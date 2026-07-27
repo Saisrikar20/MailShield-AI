@@ -1,0 +1,29 @@
+# Environment Variables & Personal Credentials
+.env
+.env.local
+
+# Private Vector Store & Local Databases
+mail_vector_store.json
+
+# Python Bytecode & Cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual Environments
+venv/
+.venv/
+env/
+ENV/
+
+# IDE & Editor Configs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Antigravity AI Logs
+.gemini/
