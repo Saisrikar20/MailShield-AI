@@ -98,28 +98,6 @@ When the two models disagree on a classification, the system applies domain and 
 
 ---
 
-## Design System
-
-The web dashboard follows a restrained, monochromatic interface language intended to match the visual standards of contemporary productivity software.
-
-| Token | Value | Application |
-|---|---|---|
-| Canvas Background | `#09090B` | Page background |
-| Surface Element | `#111113` | Sidebar, top bar, log panels |
-| Card Surface | `#18181B` | Email list items, configuration panels |
-| Border | `rgba(255,255,255,0.07)` | Card and panel outlines |
-| Primary Text | `#FAFAFA` | Headings and subject lines |
-| Secondary Text | `#A1A1AA` | Sender metadata |
-| Muted Text | `#71717A` | Timestamps and status labels |
-| Important | `#EF4444` | High-priority classification |
-| Normal | `#F59E0B` | Standard classification |
-| Low | `#3B82F6` | Informational classification |
-| Spam | `#6B7280` | Promotional or unsolicited content |
-
-Typography is set in Inter / system-ui for interface text and JetBrains Mono for model identifiers and log output.
-
----
-
 ## Installation
 
 ### Prerequisites
