@@ -1,0 +1,11 @@
+.env
+.env.local
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+.venv/
+venv/
+.gemini/
+mail_vector_store.json
+*.log

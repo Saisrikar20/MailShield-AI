@@ -1,29 +1,52 @@
-# Environment Variables & Personal Credentials
+# Environment Variables & Secrets
 .env
 .env.local
+.env.*.local
+*.env
 
-# Private Vector Store & Local Databases
+# Private Vector Store & Local Database Backups
 mail_vector_store.json
+mail_vector_store.json.bak
+mail_vector_store.json.tmp
+*.db
+*.sqlite3
 
 # Python Bytecode & Cache
 __pycache__/
 *.py[cod]
 *$py.class
+*.so
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.nox/
 
 # Virtual Environments
 venv/
 .venv/
 env/
 ENV/
+env.bak/
+venv.bak/
+
+# Logs
+*.log
+logs/
+
+# Distribution / Packaging
+build/
+dist/
+*.egg-info/
+.eggs/
 
 # IDE & Editor Configs
 .vscode/
 .idea/
 *.swp
 *.swo
+.DS_Store
+Thumbs.db
 
-# Antigravity AI Logs
+# AI Assistant Brain Logs
 .gemini/

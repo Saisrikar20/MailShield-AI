@@ -1,14 +1,23 @@
 import asyncio
 import email
-import html
 import imaplib
 import json
+import logging
 import os
+import secrets
 import time
+import time as time_mod
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import AsyncGenerator
+
+# Logging Setup
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("mailshield")
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,50 +25,101 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 import mail_rag
-
 import emailclassifier as ec
 
 app = FastAPI(title="Email Classifier & Intelligent Inbox Manager API")
 
-# Enable CORS
+# Security Headers & Request Correlation Middleware
+@app.middleware("http")
+async def security_and_logging_middleware(request: Request, call_next):
+    req_id = secrets.token_hex(6)
+    t0 = time_mod.perf_counter()
+
+    # Reject overly large payloads on POST/PUT
+    if request.method in ("POST", "PUT"):
+        content_length = request.headers.get("content-length")
+        if content_length and int(content_length) > 2 * 1024 * 1024:  # 2MB max
+            return JSONResponse({"error": "Payload too large (max 2MB)"}, status_code=413)
+
+    response = await call_next(request)
+
+    elapsed_ms = round((time_mod.perf_counter() - t0) * 1000, 2)
+    response.headers["X-Request-ID"] = req_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:;"
+
+    if not request.url.path.startswith("/static"):
+        logger.info(f"[{req_id}] {request.method} {request.url.path} -> {response.status_code} ({elapsed_ms}ms)")
+
+    return response
+
+# Enable CORS (Restricted to local origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=["http://localhost:8000", "http://127.0.0.1:8000", "http://localhost:3000"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
+# ── API Key Authentication ────────────────────────────────────────────────────
+API_KEY = os.environ.get("MAILSHIELD_API_KEY", "")
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    # Allow static files, root page, and health check without auth
+    if request.url.path in ("/", "/api/health") or request.url.path.startswith("/static"):
+        return await call_next(request)
+    # Skip auth if no API key is configured (local single-user mode)
+    if not API_KEY:
+        return await call_next(request)
+    # Check API key header
+    provided_key = request.headers.get("X-API-Key", "")
+    if provided_key != API_KEY:
+        return JSONResponse({"error": "Unauthorized: Invalid or missing X-API-Key header"}, status_code=401)
+    return await call_next(request)
+
 # Global in-memory storage for processed email history
 PROCESSED_EMAILS: list[dict] = []
+MAX_PROCESSED_EMAILS = 500
 STATS_COUNTER = Counter({"IMPORTANT": 0, "NORMAL": 0, "LOW": 0, "SPAM": 0})
-SCAN_LOGS: list[dict] = []
 IS_SCANNING = False
 
 
 def sync_processed_emails_from_rag():
-    """Auto-restore email history & golden vectors from persistent mail_vector_store.json on server startup."""
+    """Auto-restore email history & golden vectors from persistent mail_vector_store.json on server startup (O(n) set-based dedup)."""
+    seen_ids = {p.get("id") for p in PROCESSED_EMAILS if p.get("id")}
     for doc in mail_rag.rag_engine.documents:
-        record = {
-            "id": doc.get("email_id") or doc.get("id"),
-            "subject": doc.get("subject", ""),
-            "sender": doc.get("sender", ""),
-            "label": doc.get("label", "NORMAL"),
-            "source": "user_taught_rag" if doc.get("is_golden") else "ollama_rag",
-            "action": doc.get("action", "Saved in RAG"),
-            "kept_in_inbox": doc.get("label") == "IMPORTANT",
-            "telegram_sent": False,
-            "elapsed": 0.0,
-            "timestamp": doc.get("timestamp", "RAG Store"),
-            "body_snippet": doc.get("body_snippet", ""),
-        }
-        if not any(p["id"] == record["id"] for p in PROCESSED_EMAILS):
+        doc_id = doc.get("email_id") or doc.get("id")
+        if doc_id not in seen_ids:
+            record = {
+                "id": doc_id,
+                "subject": doc.get("subject", ""),
+                "sender": doc.get("sender", ""),
+                "label": doc.get("label", "NORMAL"),
+                "source": "user_taught_rag" if doc.get("is_golden") else "ollama_rag",
+                "action": doc.get("action", "Saved in RAG"),
+                "kept_in_inbox": doc.get("label") == "IMPORTANT",
+                "telegram_sent": False,
+                "elapsed": 0.0,
+                "timestamp": doc.get("timestamp", "RAG Store"),
+                "body_snippet": doc.get("body_snippet", ""),
+            }
             PROCESSED_EMAILS.append(record)
+            seen_ids.add(doc_id)
+            if len(PROCESSED_EMAILS) > MAX_PROCESSED_EMAILS:
+                PROCESSED_EMAILS.pop(0)
             STATS_COUNTER[record["label"]] += 1
 
 sync_processed_emails_from_rag()
 
 # ── REST API Endpoints ────────────────────────────────────────────────────────
+
+@app.get('/api/health')
+def health_check():
+    return {'status': 'ok', 'service': 'mailshield-ai'}
+
 
 @app.get("/api/stats")
 def get_stats():
@@ -106,7 +166,7 @@ def get_config():
         "profile": ec.PROFILE,
         "priority_senders": ec.PRIORITY_SENDERS,
         "raw_rules": [(p, l) for p, l in ec._RAW_RULES],
-        "email": ec.EMAIL,
+        "email": ec.EMAIL[:3] + '***' + ec.EMAIL[ec.EMAIL.index('@'):],
         "workers": ec.CLASSIFY_WORKERS,
         "telegram_enabled": ec.TELEGRAM_ENABLED,
         "active_models": ec.MODELS,
@@ -252,20 +312,26 @@ async def test_classify(request: Request):
 async def scan_generator() -> AsyncGenerator[str, None]:
     global IS_SCANNING, PROCESSED_EMAILS, STATS_COUNTER
     if IS_SCANNING:
-        yield f"data: {json.dumps({'type': 'error', 'message': 'A scan is already in progress'})}\n\n"
+        yield f"data: {json.dumps({'type': 'error', 'message': 'A scan is already in progress. Please wait for it to finish.'})}\n\n"
         return
 
     IS_SCANNING = True
     t_start = time.perf_counter()
+    mail = None
 
     try:
         yield f"data: {json.dumps({'type': 'status', 'stage': 'connecting', 'message': 'Connecting to Gmail IMAP...'})}\n\n"
         await asyncio.sleep(0.1)
 
         # Connect to Gmail (non-blocking)
-        mail = await asyncio.to_thread(imaplib.IMAP4_SSL, "imap.gmail.com")
-        await asyncio.to_thread(mail.login, ec.EMAIL, ec.PASSWORD)
-        await asyncio.to_thread(mail.select, "inbox")
+        try:
+            mail = await asyncio.to_thread(imaplib.IMAP4_SSL, "imap.gmail.com")
+            await asyncio.to_thread(mail.login, ec.EMAIL, ec.PASSWORD)
+            await asyncio.to_thread(mail.select, "inbox")
+        except Exception as conn_err:
+            logger.error(f"Gmail IMAP connection failed: {conn_err}")
+            yield f"data: {json.dumps({'type': 'error', 'message': f'Gmail IMAP login failed: {str(conn_err)}'})}\n\n"
+            return
 
         status, messages = await asyncio.to_thread(mail.search, None, "UNSEEN")
         if status != "OK" or not messages[0]:
@@ -317,7 +383,8 @@ async def scan_generator() -> AsyncGenerator[str, None]:
             await asyncio.sleep(0.05)
 
         # Phase 2: Parallel classification
-        yield f"data: {json.dumps({'type': 'status', 'stage': 'classifying', 'message': f'Classifying {len(raw_emails)} emails using Ollama ({ec.MODELS[0]}, {ec.MODELS[1]}) & Hard Rules...', 'total': len(raw_emails)})}\n\n"
+        models_display = ", ".join(ec.MODELS) if ec.MODELS else "phi3:latest"
+        yield f"data: {json.dumps({'type': 'status', 'stage': 'classifying', 'message': f'Classifying {len(raw_emails)} emails using Ollama ({models_display}) & Hard Rules...', 'total': len(raw_emails)})}\n\n"
 
         classified: list[dict] = []
         loop = asyncio.get_running_loop()
@@ -353,7 +420,7 @@ async def scan_generator() -> AsyncGenerator[str, None]:
             STATS_COUNTER[lbl] += 1
 
             action_desc, kept_in_inbox = await asyncio.to_thread(
-                ec.apply_action, mail, result["num"], result["msg"], lbl, result["sender"]
+                ec.apply_action, mail, result["num"], result["msg"], lbl, result["sender"], result["subject"], result["body"]
             )
 
             telegram_sent = False
@@ -378,9 +445,11 @@ async def scan_generator() -> AsyncGenerator[str, None]:
                 "body_snippet": result["body"][:300] + "..." if len(result["body"]) > 300 else result["body"],
             }
             PROCESSED_EMAILS.insert(0, record)
+            if len(PROCESSED_EMAILS) > MAX_PROCESSED_EMAILS:
+                PROCESSED_EMAILS.pop()
             scan_batch_results.append(record)
 
-            # Auto-index into Mail RAG Vector Store
+            # Auto-index into Mail RAG Vector Store (batch mode: save at end)
             try:
                 mail_rag.rag_engine.index_email(
                     email_id=record["id"],
@@ -388,21 +457,32 @@ async def scan_generator() -> AsyncGenerator[str, None]:
                     sender=record["sender"],
                     body=record["body_snippet"],
                     label=record["label"],
+                    auto_save=False,
                 )
             except Exception as e:
-                print(f"  [RAG Index Warning] {e}")
+                logger.warning(f"RAG Index Warning: {e}")
 
             yield f"data: {json.dumps({'type': 'action_applied', 'index': idx, 'total': len(classified), 'email': record})}\n\n"
             await asyncio.sleep(0.05)
 
-        await asyncio.to_thread(mail.expunge)
-        await asyncio.to_thread(mail.logout)
+        # Batch persist RAG store once after all emails are indexed
+        try:
+            mail_rag.rag_engine.save_store()
+        except Exception as e:
+            logger.error(f"RAG Store batch save error: {e}")
+
+        try:
+            await asyncio.to_thread(mail.expunge)
+            await asyncio.to_thread(mail.logout)
+        except Exception as e:
+            logger.warning(f"IMAP cleanup warning: {e}")
 
         total_time = round(time.perf_counter() - t_start, 2)
         yield f"data: {json.dumps({'type': 'complete', 'message': f'Scan finished in {total_time}s across {len(classified)} email(s).', 'emails_processed': len(classified), 'total_time': total_time, 'summary': dict(STATS_COUNTER)})}\n\n"
 
     except Exception as e:
-        yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+        logger.exception('Scan error')
+        yield f"data: {json.dumps({'type': 'error', 'message': 'Internal scan error. Check server logs.'})}\n\n"
     finally:
         IS_SCANNING = False
 
@@ -440,4 +520,7 @@ def serve_index():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", 8000))
+    debug = os.environ.get("DEBUG", "false").lower() == "true"
+    uvicorn.run("app:app", host=host, port=port, reload=debug)

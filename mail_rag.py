@@ -1,12 +1,14 @@
 import os
 import json
+import logging
 import math
 import re
-import requests
+import shutil
 from collections import Counter
 
+logger = logging.getLogger('mailshield')
+
 VECTOR_STORE_PATH = os.path.join(os.path.dirname(__file__), "mail_vector_store.json")
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/embeddings")
 
 
 def _tokenize(text: str) -> list[str]:
@@ -37,42 +39,43 @@ class MailRAGEngine:
         self.load_store()
 
     def load_store(self):
-        """Load vector store documents from local disk."""
+        """Load vector store documents from local disk with backup recovery."""
         if os.path.exists(self.store_path):
             try:
                 with open(self.store_path, "r", encoding="utf-8") as f:
                     self.documents = json.load(f)
+                logger.info(f'RAG store loaded: {len(self.documents)} documents')
             except Exception as e:
-                print(f"  [RAG Store Load Warning] {e}")
+                logger.warning(f'RAG store corrupted, attempting backup recovery: {e}')
+                backup_path = self.store_path + '.bak'
+                if os.path.exists(backup_path):
+                    try:
+                        with open(backup_path, "r", encoding="utf-8") as f:
+                            self.documents = json.load(f)
+                        logger.info(f'RAG store recovered from backup: {len(self.documents)} documents')
+                        return
+                    except Exception:
+                        pass
                 self.documents = []
         else:
             self.documents = []
 
     def save_store(self):
-        """Persist vector store documents to local disk."""
+        """Persist vector store documents to local disk with atomic write and backup."""
         try:
-            with open(self.store_path, "w", encoding="utf-8") as f:
+            # Create backup of existing store before overwriting
+            if os.path.exists(self.store_path):
+                shutil.copy2(self.store_path, self.store_path + '.bak')
+            tmp_path = self.store_path + '.tmp'
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.documents, f, indent=2)
+            shutil.move(tmp_path, self.store_path)
         except Exception as e:
-            print(f"  [RAG Store Save Error] {e}")
+            logger.error(f'RAG store save error: {e}')
 
-    def _get_embedding(self, text: str) -> list[float] | None:
-        """Fetch dense vector embedding from local Ollama API if available."""
-        try:
-            r = requests.post(
-                OLLAMA_URL,
-                json={"model": "phi3:latest", "prompt": text[:500]},
-                timeout=5,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if "embedding" in data:
-                    return data["embedding"]
-        except Exception:
-            pass
-        return None
 
-    def index_email(self, email_id: int | str, subject: str, sender: str, body: str, label: str, is_golden: bool = False):
+
+    def index_email(self, email_id: int | str, subject: str, sender: str, body: str, label: str, is_golden: bool = False, auto_save: bool = True):
         """Index a scanned email into the RAG vector store."""
         full_text = f"{subject} {sender} {body[:600]}"
         tokens = Counter(_tokenize(full_text))
@@ -95,7 +98,8 @@ class MailRAGEngine:
             }
             self.documents.append(doc)
 
-        self.save_store()
+        if auto_save:
+            self.save_store()
 
     def teach_model(self, email_id: int | str, subject: str, sender: str, body: str, corrected_label: str):
         """Save a explicit user re-classification as a high-priority Golden Example."""

@@ -1,4 +1,5 @@
 import imaplib
+import logging
 import email
 import email.header
 import email.utils
@@ -9,6 +10,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+logger = logging.getLogger('mailshield')
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -24,8 +27,8 @@ def _load_env_file():
                         k, v = k.strip(), v.strip().strip('"').strip("'")
                         if k:
                             os.environ[k] = v
-        except Exception:
-            pass
+        except Exception as e:
+            logging.warning(f'Failed to parse .env file: {e}')
 
 _load_env_file()
 
@@ -67,7 +70,7 @@ def send_telegram(text: str, reply_markup: dict = None) -> None:
             timeout=10,
         )
     except Exception as e:
-        print(f"  [Telegram error] {e}")
+        logger.error(f"Telegram error: {e}")
 
 
 def format_telegram_message(subject: str, sender: str, source: str, body: str) -> tuple[str, dict]:
@@ -241,6 +244,146 @@ def extract_sender_email(sender: str) -> str:
     return match.group(1) if match else sender.strip()
 
 
+# ── Expired Event & Registration Detection ───────────────────────────────────
+
+MONTH_LOOKUP = {
+    'jan': 1, 'january': 1,
+    'feb': 2, 'february': 2,
+    'mar': 3, 'march': 3,
+    'apr': 4, 'april': 4,
+    'may': 5,
+    'jun': 6, 'june': 6,
+    'jul': 7, 'july': 7,
+    'aug': 8, 'august': 8,
+    'sep': 9, 'september': 9, 'sept': 9,
+    'oct': 10, 'october': 10,
+    'nov': 11, 'november': 11,
+    'dec': 12, 'december': 12,
+}
+
+EVENT_REGISTRATION_REGEX = re.compile(
+    r"\b(register|registration|deadline|last date|due date|apply (before|by|on)|"
+    r"held on|scheduled on|valid (till|until|through)|event date|webinar|workshop|"
+    r"hackathon|contest|symposium|conference|session|ideathon|summit|bootcamp|recruitment|audition)\b",
+    re.IGNORECASE
+)
+
+ACADEMIC_EXAM_EXCLUSION_REGEX = re.compile(
+    r"\b(time.?table|cat\s*(i|ii|1|2)|ese\b|recat\b|internal.*mark|grade|result|gpa|cgpa|od list|od letter|attendance|arrear|detained)\b",
+    re.IGNORECASE
+)
+
+
+def extract_dates_from_text(text: str) -> list[datetime]:
+    """Extract candidate dates mentioned in subject or body text."""
+    found_dates = []
+    current_year = datetime.now().year
+
+    # 1. Matches: "15th August 2026", "15 Aug 2026", "15th August", "15 Aug"
+    p1 = re.finditer(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember|t)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:\s*,?\s*(\d{4}|\d{2}))?\b",
+        text,
+        re.IGNORECASE
+    )
+    for m in p1:
+        try:
+            day = int(m.group(1))
+            month = MONTH_LOOKUP.get(m.group(2).lower()[:3], 1)
+            yr_str = m.group(3)
+            if yr_str:
+                yr = int(yr_str) if len(yr_str) == 4 else 2000 + int(yr_str)
+            else:
+                yr = current_year
+            found_dates.append(datetime(yr, month, day))
+        except (ValueError, OverflowError):
+            pass
+
+    # 2. Matches: "August 15, 2026", "Aug 15th 2026", "August 15"
+    p2 = re.finditer(
+        r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember|t)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}|\d{2}))?\b",
+        text,
+        re.IGNORECASE
+    )
+    for m in p2:
+        try:
+            month = MONTH_LOOKUP.get(m.group(1).lower()[:3], 1)
+            day = int(m.group(2))
+            yr_str = m.group(3)
+            if yr_str:
+                yr = int(yr_str) if len(yr_str) == 4 else 2000 + int(yr_str)
+            else:
+                yr = current_year
+            found_dates.append(datetime(yr, month, day))
+        except (ValueError, OverflowError):
+            pass
+
+    # 3. Matches: "15/08/2026", "15-08-2026", "15.08.2026", "15/08/26"
+    p3 = re.finditer(
+        r"\b(\d{1,2})[\/\.-](\d{1,2})[\/\.-](\d{4}|\d{2})\b",
+        text
+    )
+    for m in p3:
+        try:
+            day = int(m.group(1))
+            month = int(m.group(2))
+            yr_str = m.group(3)
+            yr = int(yr_str) if len(yr_str) == 4 else 2000 + int(yr_str)
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                found_dates.append(datetime(yr, month, day))
+        except (ValueError, OverflowError):
+            pass
+
+    # 4. Matches: "2026-08-15"
+    p4 = re.finditer(
+        r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b",
+        text
+    )
+    for m in p4:
+        try:
+            yr = int(m.group(1))
+            month = int(m.group(2))
+            day = int(m.group(3))
+            if 1 <= month <= 12 and 1 <= day <= 31:
+                found_dates.append(datetime(yr, month, day))
+        except (ValueError, OverflowError):
+            pass
+
+    return found_dates
+
+
+def check_is_expired_event_or_registration(subject: str, sender: str, body: str) -> tuple[bool, str]:
+    """
+    Checks if an email is an event, workshop, webinar, hackathon, or registration email
+    whose event/registration date has already passed.
+    Returns: (is_expired, explanation)
+    """
+    full_text = f"{subject}\n{body[:3000]}"
+
+    # Exclude official academic examination circulars from auto-trashing
+    if ACADEMIC_EXAM_EXCLUSION_REGEX.search(subject):
+        return False, ""
+
+    # Must match event/registration/deadline keywords
+    if not EVENT_REGISTRATION_REGEX.search(full_text):
+        return False, ""
+
+    # Extract all mentioned dates
+    dates = extract_dates_from_text(full_text)
+    if not dates:
+        return False, ""
+
+    # Compare the latest date found in the email with today
+    latest_event_date = max(dates)
+    now = datetime.now()
+
+    # If the latest event/registration date is strictly before today
+    if latest_event_date.date() < now.date():
+        formatted_date = latest_event_date.strftime("%d %b %Y")
+        return True, f"Event/Registration deadline passed on {formatted_date}"
+
+    return False, ""
+
+
 # ── Classification ────────────────────────────────────────────────────────────
 
 def apply_hard_rules(subject: str, sender: str, body: str) -> str | None:
@@ -259,12 +402,12 @@ def _call_model(model: str, prompt: str) -> str | None:
             timeout=OLLAMA_TIMEOUT,
         )
         r.raise_for_status()
-        raw = r.json()["response"].strip().upper()
+        raw = r.json().get("response", "").strip().upper()
         for word in raw.split():
             if word.strip(".,!?") in VALID_LABELS:
                 return word.strip(".,!?")
     except Exception as e:
-        print(f"  [model:{model}] {e}")
+        logger.error(f"model:{model} error: {e}")
     return None
 
 
@@ -308,8 +451,8 @@ Body (first 800 chars): {body[:800]}
 Reply with ONE WORD only — IMPORTANT, NORMAL, LOW, or SPAM."""
 
     results: dict[str, str] = {}
-    with ThreadPoolExecutor(max_workers=len(MODELS)) as pool:
-        futures = {pool.submit(_call_model, m, prompt): m for m in MODELS}
+    futures = {_LLM_POOL.submit(_call_model, m, prompt): m for m in MODELS}
+    if True:
         for future in as_completed(futures):
             label = future.result()
             if label:
@@ -353,33 +496,54 @@ def connect_imap_fresh() -> imaplib.IMAP4_SSL:
             time.sleep(1)
 
 
-def apply_action(mail_conn, num: bytes, msg, label: str, sender: str) -> tuple[str, bool]:
+def apply_action(mail_conn, num: bytes, msg, label: str, sender: str, subject: str = "", body: str = "") -> tuple[str, bool]:
     """Returns (description, kept_in_inbox). Handles IMAP socket resets & SSL BAD_LENGTH safely."""
     age_days = get_email_age_days(msg)
     is_old   = age_days > 90
     priority = is_priority_sender(sender)
+
+    # Extract subject & body if not supplied
+    if not subject:
+        subject = decode_header_value(msg.get("subject", "") or "(no subject)")
+    if not body:
+        body = extract_body(msg)
+
+    # Check if event/registration/deadline date has already passed
+    is_expired_event, expired_reason = check_is_expired_event_or_registration(subject, sender, body)
 
     active_conn = mail_conn
 
     def _exec_imap(cmd, *args):
         nonlocal active_conn
         try:
-            return getattr(active_conn, cmd)(*args)
+            getattr(active_conn, cmd)(*args)
+            return True
         except Exception:
             try:
                 # Re-create brand new SSL socket connection to clear stale/corrupt SSL buffer
                 active_conn = connect_imap_fresh()
-                return getattr(active_conn, cmd)(*args)
+                getattr(active_conn, cmd)(*args)
+                return True
             except Exception as e:
-                print(f"  [IMAP Exec Error] {e}")
+                logger.error(f"IMAP exec error: {e}")
+                return False
 
     def trash():
-        _exec_imap("copy", num, "[Gmail]/Trash")
-        _exec_imap("store", num, "+FLAGS", "\\Deleted")
+        if not _exec_imap("copy", num, "[Gmail]/Trash"):
+            logger.warning(f"IMAP copy to Trash failed for message {num}")
+        if not _exec_imap("store", num, "+FLAGS", "\\Deleted"):
+            logger.warning(f"IMAP store Deleted flag failed for message {num}")
 
     def archive():
-        _exec_imap("copy", num, "[Gmail]/All Mail")
-        _exec_imap("store", num, "+FLAGS", "\\Deleted")
+        if not _exec_imap("copy", num, "[Gmail]/All Mail"):
+            logger.warning(f"IMAP copy to All Mail failed for message {num}")
+        if not _exec_imap("store", num, "+FLAGS", "\\Deleted"):
+            logger.warning(f"IMAP store Deleted flag failed for message {num}")
+
+    # Priority 1: If event/registration date has already passed -> Auto-trash!
+    if is_expired_event:
+        trash()
+        return f"Trashed ({expired_reason})", False
 
     if priority:
         if is_old:
@@ -405,21 +569,6 @@ def apply_action(mail_conn, num: bytes, msg, label: str, sender: str) -> tuple[s
     return f"Trashed ({label})", False
 
 
-# ── Colors ────────────────────────────────────────────────────────────────────
-COLORS = {
-    "IMPORTANT": "\033[91m",
-    "NORMAL":    "\033[93m",
-    "LOW":       "\033[94m",
-    "SPAM":      "\033[90m",
-    "RESET":     "\033[0m",
-}
-
-def colored(text: str, label: str) -> str:
-    return f"{COLORS.get(label, '')}{text}{COLORS['RESET']}"
-
-_print_lock = threading.Lock()
-
-
 # ── Classify worker ───────────────────────────────────────────────────────────
 
 def classify_worker(item: dict) -> dict:
@@ -427,115 +576,3 @@ def classify_worker(item: dict) -> dict:
     label, source = classify_email(item["subject"], item["sender"], item["body"])
     elapsed = time.perf_counter() - t0
     return {**item, "label": label, "source": source, "elapsed": elapsed}
-
-
-# ── Main ──────────────────────────────────────────────────────────────────────
-
-def main():
-    t_start = time.perf_counter()
-
-    print("Connecting to Gmail...")
-    mail = imaplib.IMAP4_SSL("imap.gmail.com")
-    mail.login(EMAIL, PASSWORD)
-    mail.select("inbox")
-
-    status, messages = mail.search(None, "UNSEEN")
-    if status != "OK" or not messages[0]:
-        print("No unread emails.")
-        mail.logout()
-        return
-
-    nums = messages[0].split()
-    print(f"Found {len(nums)} unread email(s).\n")
-
-    # ── Phase 1: Sequential IMAP fetch (one stable connection) ───────────────
-    print("Fetching emails...")
-    raw_emails: list[dict] = []
-
-    for num in nums:
-        status, data = mail.fetch(num, "(RFC822)")
-        raw = None
-        for part in data:
-            if isinstance(part, tuple) and len(part) >= 2 and part[1] is not None:
-                raw = part[1]
-                break
-        if raw is None:
-            print(f"  [WARN] Could not fetch message {num}, skipping.")
-            continue
-
-        msg     = email.message_from_bytes(raw)
-        subject = decode_header_value(msg["subject"] or "(no subject)")
-        sender  = msg["from"] or ""
-        body    = extract_body(msg)
-
-        raw_emails.append({
-            "num": num, "msg": msg,
-            "subject": subject, "sender": sender, "body": body,
-        })
-
-    print(f"Fetched {len(raw_emails)} emails. Classifying in parallel...\n")
-
-    # ── Phase 2: Parallel classification (no IMAP) ───────────────────────────
-    classified: list[dict] = []
-
-    with ThreadPoolExecutor(max_workers=CLASSIFY_WORKERS) as pool:
-        futures = {pool.submit(classify_worker, item): item for item in raw_emails}
-        for future in as_completed(futures):
-            result = future.result()
-            classified.append(result)
-
-            label   = result["label"]
-            source  = result["source"]
-            subject = result["subject"]
-            sender  = result["sender"]
-            elapsed = result["elapsed"]
-
-            with _print_lock:
-                print(
-                    f"{colored(f'[{label}]', label):<20} "
-                    f"[{source:<22}] "
-                    f"{subject[:45]!r}"
-                )
-                print(f"{'':20}   From: {sender}")
-                print(f"{'':20}   Classified in {elapsed:.1f}s\n")
-
-    # ── Phase 3: IMAP actions + Telegram notifications ────────────────────────
-    stats = Counter()
-    print("Applying actions...")
-
-    for result in classified:
-        label  = result["label"]
-        stats[label] += 1
-
-        action_desc, kept_in_inbox = apply_action(
-            mail, result["num"], result["msg"], label, result["sender"]
-        )
-
-        print(f"  {colored(label, label):<20} → {action_desc}")
-
-        # Send Telegram alert only for IMPORTANT emails kept in inbox
-        if kept_in_inbox:
-            tg_msg, reply_markup = format_telegram_message(
-                result["subject"], result["sender"], result["source"], result["body"]
-            )
-            send_telegram(tg_msg, reply_markup)
-            print(f"  {'':18} ✈ Telegram sent → {result['sender']}")
-
-    mail.expunge()
-
-    # ── Summary ───────────────────────────────────────────────────────────────
-    total = time.perf_counter() - t_start
-    print(f"\n{'─' * 65}")
-    print("Summary:")
-    for lbl in ("IMPORTANT", "NORMAL", "LOW", "SPAM"):
-        print(f"  {colored(lbl, lbl):<20} {stats[lbl]}")
-    print(f"\n  Total time : {total:.1f}s  ({len(classified)} emails)")
-    print(f"  Avg / email: {total/max(len(classified),1):.1f}s")
-    print(f"{'─' * 65}")
-
-    mail.logout()
-    print("Done.")
-
-
-if __name__ == "__main__":
-    main()

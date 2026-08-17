@@ -1,6 +1,7 @@
 // App State & DOM Elements
 let currentTab = 'dashboard';
 let currentFilter = 'ALL';
+let baseEmails = [];
 let allEmails = [];
 let scanEventSource = null;
 
@@ -118,10 +119,12 @@ function initFilterTabs() {
           } catch (e) {
             console.error('RAG Search Error:', e);
           }
+          allEmails = [...baseEmails];
           renderEmailTable();
         }, 250);
       } else {
-        loadEmails();
+        allEmails = [...baseEmails];
+        renderEmailTable();
       }
     });
   }
@@ -184,7 +187,8 @@ async function loadEmails() {
   try {
     const res = await fetch('/api/emails');
     const data = await res.json();
-    allEmails = data.emails || [];
+    baseEmails = data.emails || [];
+    allEmails = [...baseEmails];
     renderEmailTable();
   } catch (err) {
     console.error('Failed to load emails:', err);
@@ -396,7 +400,7 @@ async function loadConfig() {
     list.innerHTML = data.priority_senders.map(s => `
       <li class="tag-item">
         <span>${escapeHtml(s)}</span>
-        <span class="tag-remove" onclick="removePrioritySender('${s}')">&times;</span>
+        <span class="tag-remove" data-sender="${escapeHtml(s)}" onclick="removePrioritySender(this.dataset.sender)">&times;</span>
       </li>
     `).join('');
 
