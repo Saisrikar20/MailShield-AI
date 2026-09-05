@@ -44,6 +44,7 @@ OLLAMA_TIMEOUT = int(os.environ.get("OLLAMA_TIMEOUT", 45))
 MODELS = ["phi3:latest", "mistral:latest"]
 
 CLASSIFY_WORKERS = int(os.environ.get("CLASSIFY_WORKERS", 2))
+_LLM_POOL = ThreadPoolExecutor(max_workers=4)
 
 VALID_LABELS = {"IMPORTANT", "NORMAL", "LOW", "SPAM"}
 
